@@ -1,0 +1,470 @@
+这是目前的主函数：
+
+# ==========================================
+# main.py - 主执行程序
+# ==========================================
+import os
+import time
+import numpy as np
+import pandas as pd
+import paras
+from data_loader import load_index_variables
+from backtest_engine import run_rolling_backtest
+from evaluation import calculate_metrics
+
+
+def run_single_backtest(target_index, method_name):
+    """
+    运行单个数据集和单一方法的组合优化与回测，并记录耗时
+    """
+    print(f"\n{'=' * 50}")
+    print(f"=== 开始处理 | 数据集: {target_index} | 方法: {method_name} ===")
+    print(f"{'=' * 50}")
+
+    # 记录开始时间
+    start_time = time.time()
+
+    try:
+        # 1. 加载数据 (使用传入的 target_index)
+        (dates, tickers, vector_rf, vector_idx_ret,
+         matrix_const_ret, matrix_const_vol) = load_index_variables(
+            index_name=target_index,
+            data_dir=paras.DATA_DIR
+        )
+        print("=== 数据加载成功 ===")
+
+        # 提前构建权重文件的路径 (使用传入的 target_index 和 method_name)
+        filename = f"weights_{target_index}_{method_name}.csv"
+
+        # 确保权重保存目录存在
+        if not os.path.exists(paras.WEIGHTS_DIR):
+            os.makedirs(paras.WEIGHTS_DIR)
+        filepath = os.path.join(paras.WEIGHTS_DIR, filename)
+
+        # 2. 获取组合收益率
+        T = len(dates)
+        port_returns = np.full(T, np.nan)
+
+        # 新增逻辑：如果方法名为 "index"，直接使用指数收益率
+        if method_name.lower() == "index":
+            print("\n=== 方法为 index，直接使用指数收益率作为组合收益率，跳过权重计算 ===")
+            port_returns = vector_idx_ret
+        else:
+            # 检查是否已存在保存的投资组合，决定是读取还是重新优化
+            if os.path.exists(filepath):
+                print(f"\n=== 发现已保存的投资组合，直接读取: {filepath} ===")
+                # 读取 CSV，第一列为 index (dates)
+                df_weights = pd.read_csv(filepath, index_col=0)
+                weights_matrix = df_weights.values
+
+                # 使用读取的权重计算 Out-of-sample 期间的组合收益率
+                for t in range(T):
+                    # 如果当前行的权重不全为 NaN (即属于 out-of-sample 期间)
+                    if not np.isnan(weights_matrix[t]).all():
+                        port_returns[t] = np.dot(weights_matrix[t], matrix_const_ret[t])
+            else:
+                print("\n=== 未找到已保存的权重，开始投资组合优化与回测 ===")
+                # 传入当前的 method_name
+                weights_matrix, port_returns = run_rolling_backtest(
+                    matrix_const_ret=matrix_const_ret,
+                    vector_rf=vector_rf,
+                    vector_idx_ret=vector_idx_ret,
+                    dataset_name = target_index,
+                    method=method_name
+                )
+
+                # 保存权重到文件
+                if paras.SAVE_WEIGHTS:
+                    print("\n=== 保存投资组合权重 ===")
+                    # 构建 DataFrame，行索引为日期，列名为股票代码
+                    df_weights = pd.DataFrame(weights_matrix, index=dates, columns=tickers)
+                    df_weights.to_csv(filepath)
+                    print(f"权重已保存至: {filepath}")
+                    print("说明: In-sample 期间的权重显示为 NaN。")
+
+        # 3. 计算评估指标
+        print("\n=== 计算评估指标 ===")
+        metrics = calculate_metrics(
+            port_returns=port_returns,
+            bench_returns=vector_idx_ret,
+            rf_returns=vector_rf
+        )
+
+        # 记录结束时间并计算耗时
+        end_time = time.time()
+        elapsed_time = end_time - start_time
+
+        # 4. 格式化单行输出并保存到 TXT (新增 Time 字段)
+        # 假设 target_index 和 method_name 的最大长度分别为 10 和 15
+        # 数值部分统一向右对齐，预留足够的宽度（例如 7 位字符宽度）
+
+        result_line = (
+            f"{target_index:<12} | "
+            f"{method_name:<15} | "
+            f"Ann_Ret: {metrics.get('Annualized Return', 0):>7.4f} | "
+            f"Ann_Vol: {metrics.get('Annualized Volatility', 0):>7.4f} | "
+            f"MaxDD: {metrics.get('Max Drawdown', 0):>7.4f} | "
+            f"Alpha: {metrics.get('Annualized Alpha', 0):>7.4f} | "
+            f"Beta: {metrics.get('Beta', 0):>7.4f} | "
+            f"Sharpe: {metrics.get('Sharpe Ratio', 0):>7.4f} | "
+            f"Sortino: {metrics.get('Sortino Ratio', 0):>7.4f} | "
+            f"Omega: {metrics.get('Omega Ratio', 0):>7.4f} | "
+            f"CSR: {metrics.get('Conditional Sharpe Ratio (CSR)', 0):>7.4f} | "
+            f"ESR: {metrics.get('Entropic Sharpe Ratio (ESR)', 0):>7.4f} | "
+            f"Calmar: {metrics.get('Calmar Ratio', 0):>7.4f} | "
+            f"Martin: {metrics.get('Martin Ratio', 0):>7.4f} | "
+            f"Pain: {metrics.get('Pain Ratio', 0):>7.4f} | "
+            f"CPR: {metrics.get('Conditional Pain Ratio (CPR)', 0):>7.4f} | "
+            f"Time: {elapsed_time:>6.2f}s"
+        )
+
+        print(f"\n--- {target_index} - {method_name} 策略最终表现 ---")
+        print(result_line)
+
+        # 追加保存到 txt 文件中
+        results_txt_path = "evaluation_results.txt"
+        with open(results_txt_path, "a", encoding="utf-8") as f:
+            f.write(result_line + "\n")
+        print(f"\n=== 评估结果已追加保存至: {results_txt_path} ===")
+
+    except Exception as e:
+        # 捕获异常但不要让整个程序崩溃，这样可以继续跑下一个组合
+        end_time = time.time()
+        elapsed_time = end_time - start_time
+        error_msg = f"[错误] {target_index} - {method_name} 运行出错: {e} (耗时: {elapsed_time:.2f}s)"
+        print(f"\n{error_msg}")
+
+        # 将错误信息也记录到日志文件中，方便排查
+        with open("evaluation_results.txt", "a", encoding="utf-8") as f:
+            f.write(f"{target_index}, {method_name}, ERROR: {e}, Time: {elapsed_time:.2f}s\n")
+
+
+if __name__ == "__main__":
+    print("=== 批量回测程序启动 ===")
+
+    # 记录整个批量任务的总开始时间
+    total_start_time = time.time()
+
+    # 从 paras.py 中获取定义好的列表
+    indexes_to_run = getattr(paras, 'TARGET_INDEXES', [])
+    methods_to_run = getattr(paras, 'METHODS', [])
+
+    # 检查列表是否为空
+    if not indexes_to_run or not methods_to_run:
+        print("警告: 在 paras.py 中未找到 TARGET_INDEXES 或 METHODS 列表，或列表为空。")
+    else:
+        # 双重循环遍历所有组合
+        for idx in indexes_to_run:
+            for mtd in methods_to_run:
+                run_single_backtest(target_index=idx, method_name=mtd)
+
+    total_end_time = time.time()
+    total_elapsed = total_end_time - total_start_time
+    print(f"\n=== 所有组合批量回测执行完毕 | 总耗时: {total_elapsed:.2f} 秒 ===")
+
+这是参数函数：
+# ==========================================
+# paras.py - 全局参数配置文件
+# ==========================================
+import os
+
+
+
+# ==========================================
+# 定义要测试的数据集（指数）列表
+TARGET_INDEXES = ['DAX', 'DJIA', 'FTSE100', 'HSI', 'Nasdaq100', 'SP100']  # 替换为你实际的指数名称
+# TARGET_INDEXES = ['Nasdaq100']  # 替换为你实际的指数名称, 'FTSE100', 'Nasdaq100', 'SP100'
+# 定义要测试的优化方法列表
+METHODS = [
+    'index', 'equal_weight',
+    'max_sharpe', 'max_sor', 'max_or', 'max_csr', 'max_esr','max_cr', 'max_mr', 'max_pr', 'max_cpr',
+    'max_sharpe_rssd', 'max_sor_rssd', 'max_or_rssd', 'max_csr_rssd','max_esr_rssd','max_cr_rssd', 'max_mr_rssd', 'max_pr_rssd', 'max_cpr_rssd'
+] # 替换为你实际支持的方法
+# ==========================================
+
+
+# 1. 数据路径设置
+DATA_DIR = 'data_txt'  # 存放 txt 数据文件的文件夹名称
+
+# 3. 基础模型/算法参数
+RISK_AVERSION = 3.0          # 风险厌恶系数
+TRANSACTION_COST = 0.001     # 假设的交易成本费率 (千分之一)
+MAX_WEIGHT = 1             # 单个资产的最大权重限制 (20%)
+
+# 4. 回测框架参数 (新增)
+WEEKS_PER_YEAR = 52          # 一年的周数 (用于年化计算)
+IN_SAMPLE_YEARS = 5          # In-sample 窗口长度 (年)
+IN_SAMPLE_WEEKS = IN_SAMPLE_YEARS * WEEKS_PER_YEAR # In-sample 窗口长度 (周)
+
+REBALANCE_STEP_1 = 1          # 调仓步长 (周)，即你提到的 n，这里设为4周(约1个月)调仓一次
+REBALANCE_STEP_2 = 12
+
+# 5. 结果保存设置 (新增)
+SAVE_WEIGHTS = True          # 是否保存每周的投资组合权重
+WEIGHTS_DIR = 'results_weights' # 保存权重的文件夹名称
+
+# 自动创建结果文件夹
+if SAVE_WEIGHTS and not os.path.exists(WEIGHTS_DIR):
+    os.makedirs(WEIGHTS_DIR)
+
+backtest_engine.py：
+import numpy as np
+import paras
+from portfolio_models import (optimize_equal_weight,
+                              optimize_max_sharpe,optimize_max_sor,optimize_max_or,
+                              optimize_max_csr,optimize_max_esr,optimize_max_cr,
+                              optimize_max_mr,optimize_max_pr,optimize_max_cpr)
+
+from portfolio_models_rssd import (
+    optimize_max_sharpe_rssd, optimize_max_sor_rssd, optimize_max_or_rssd,
+    optimize_max_csr_rssd, optimize_max_esr_rssd, optimize_max_cr_rssd,
+    optimize_max_mr_rssd, optimize_max_pr_rssd, optimize_max_cpr_rssd,
+    load_rssd_parameters)
+
+
+def run_rolling_backtest(matrix_const_ret, vector_rf, vector_idx_ret, dataset_name, method):
+    """
+    执行滚动窗口回测
+    :return: 权重矩阵 (T x N), 组合收益率向量 (T,)
+    """
+    T, N = matrix_const_ret.shape
+
+    # 初始化权重矩阵和收益率向量，全填入 NaN
+    weights_matrix = np.full((T, N), np.nan)
+    portfolio_returns = np.full(T, np.nan)
+
+    in_sample_len = paras.IN_SAMPLE_WEEKS
+    # step = paras.REBALANCE_STEP
+    step = paras.REBALANCE_STEP_2 if 'rssd' in method else paras.REBALANCE_STEP_1
+
+    print(f"开始回测: 总周数 {T}, In-sample 窗口 {in_sample_len} 周, 调仓步长 {step} 周")
+
+    params_dict = load_rssd_parameters("rssd_paras.xlsx")
+    # 滚动窗口循环
+    for t in range(in_sample_len, T, step):
+        # 1. 提取 In-sample 数据
+        insample_ret = matrix_const_ret[t - in_sample_len: t]
+        insample_rf_vec = vector_rf[t - in_sample_len: t]  # 提取完整的无风险收益率向量
+        rf_end = insample_rf_vec[-1]  # 提取期末最新的无风险收益率
+
+        # 提取基准指数的 In-sample 数据 (RSSD 方法专用)
+        insample_idx = vector_idx_ret[t - in_sample_len: t]
+
+        # 2. 投资组合优化，得到调仓日的期初目标权重
+        if method == 'equal_weight':
+            target_w = optimize_equal_weight(insample_ret)
+        elif method == 'max_sharpe':
+            target_w = optimize_max_sharpe(insample_ret, rf_end)
+        elif method == 'max_sor':
+            # SoR 需要期末值算预期收益，需要向量算历史下行风险
+            target_w = optimize_max_sor(insample_ret, rf_end, insample_rf_vec)
+        elif method == 'max_or':
+            # OR 同样需要期末值和向量
+            target_w = optimize_max_or(insample_ret, rf_end, insample_rf_vec)
+        elif method == 'max_csr':
+            target_w = optimize_max_csr(insample_ret, rf_end)
+        elif method == 'max_esr':
+            target_w = optimize_max_esr(insample_ret, rf_end)
+        elif method == 'max_cr':
+            target_w = optimize_max_cr(insample_ret, rf_end)
+        elif method == 'max_mr':
+            target_w = optimize_max_mr(insample_ret, rf_end)
+        elif method == 'max_pr':
+            target_w = optimize_max_pr(insample_ret, rf_end)
+        elif method == 'max_cpr':
+            target_w = optimize_max_cpr(insample_ret, rf_end)
+
+        # ==========================================
+        # 以下为新增的 RSSD 优化方法分支
+        # ==========================================
+        elif method == 'max_sharpe_rssd':
+            target_w = optimize_max_sharpe_rssd(insample_ret, insample_idx, rf_end, dataset_name, params_dict)
+        elif method == 'max_sor_rssd':
+            # 保持与原方法一致的参数列表结构，并在末尾加上 RSSD 所需参数
+            target_w = optimize_max_sor_rssd(insample_ret, insample_idx, rf_end, insample_rf_vec, dataset_name, params_dict)
+        elif method == 'max_or_rssd':
+            target_w = optimize_max_or_rssd(insample_ret, insample_idx, rf_end, insample_rf_vec, dataset_name, params_dict)
+        elif method == 'max_csr_rssd':
+            target_w = optimize_max_csr_rssd(insample_ret, insample_idx, rf_end, dataset_name, params_dict)
+        elif method == 'max_esr_rssd':
+            target_w = optimize_max_esr_rssd(insample_ret, insample_idx, rf_end, dataset_name, params_dict)
+        elif method == 'max_cr_rssd':
+            target_w = optimize_max_cr_rssd(insample_ret, insample_idx, rf_end, dataset_name, params_dict)
+        elif method == 'max_mr_rssd':
+            target_w = optimize_max_mr_rssd(insample_ret, insample_idx, rf_end, dataset_name, params_dict)
+        elif method == 'max_pr_rssd':
+            target_w = optimize_max_pr_rssd(insample_ret, insample_idx, rf_end, dataset_name, params_dict)
+        elif method == 'max_cpr_rssd':
+            target_w = optimize_max_cpr_rssd(insample_ret, insample_idx, rf_end, dataset_name, params_dict)
+        else:
+            raise ValueError(f"未知的优化方法: {method}")
+
+        # 3. 确定 Out-of-sample 的应用区间
+        end_idx = min(t + step, T)
+
+        # 4. 记录权重并计算 Out-of-sample 收益率 (考虑权重漂移)
+        current_w = target_w.copy()  # 当前实际权重
+
+        for i in range(t, end_idx):
+            # 记录本期期初的实际权重
+            weights_matrix[i, :] = current_w
+
+            # 计算本期的组合收益率
+            # 注意：这里假设 matrix_const_ret 是简单收益率 (Simple Returns)
+            port_ret = np.dot(current_w, matrix_const_ret[i])
+            portfolio_returns[i] = port_ret
+
+            # 如果还没到回测结束，计算下一期期初的漂移权重
+            if i + 1 < T:
+                # 权重漂移公式: w_next = w_current * (1 + R) / (1 + R_port)
+                current_w = current_w * (1 + matrix_const_ret[i]) / (1 + port_ret)
+
+            # --- 交易成本预留位置 ---
+            # 如果要算交易成本，可以在 i == t 时，比较 current_w (即 target_w)
+            # 和上一个周期结束时(t-1)漂移后的权重，计算换手率并扣除成本。
+
+    return weights_matrix, portfolio_returns
+
+evaluation.py:
+# ==========================================
+# evaluation.py - 策略评估指标计算
+# ==========================================
+import numpy as np
+from scipy import stats
+from scipy.optimize import minimize_scalar
+import paras
+
+
+def calculate_metrics(port_returns, bench_returns, rf_returns, theta=0.95):
+    """
+    计算评估指标 (仅针对 out-of-sample 期间，即非 NaN 的部分)
+    全指标统一年化口径，符合学术论文与对冲基金行业标准
+    """
+    # 过滤掉 NaN 的部分 (In-sample 期间)
+    valid_idx = ~np.isnan(port_returns)
+
+    # 提取有效数据，并强制展平为 1D 数组
+    pr = port_returns[valid_idx].flatten()
+    br = bench_returns[valid_idx].flatten()
+    rf = rf_returns[valid_idx].flatten()
+
+    weeks = paras.WEEKS_PER_YEAR
+    m = len(pr)
+
+    # 1. 年化收益率 (复利年化，行业标准)
+    mean_weekly_ret = np.mean(pr)
+    annual_return = (1 + mean_weekly_ret) ** weeks - 1
+
+    # 基础超额收益：周度+年化
+    excess_ret = pr - rf
+    mean_excess_ret = np.mean(excess_ret)
+    annual_excess_ret = mean_excess_ret * weeks  # 算术年化，行业通用
+
+    # 2. 年化夏普比率 (Sharpe Ratio) ✅ 原写法完全正确
+    weekly_volatility = np.std(pr, ddof=1)
+    annual_volatility = weekly_volatility * np.sqrt(weeks)
+    sharpe_ratio = (annual_excess_ret / annual_volatility) if annual_volatility != 0 else 0
+
+    # 3. 年化Sortino Ratio (SoR) ✅ 原写法完全正确
+    downside_diff = np.maximum(rf - pr, 0)
+    downside_dev = np.sqrt(np.mean(downside_diff ** 2))
+    annual_downside_dev = downside_dev * np.sqrt(weeks)
+    sortino_ratio = (annual_excess_ret / annual_downside_dev) if annual_downside_dev != 0 else 0
+
+    # 4. Omega Ratio (OR) ✅ 原写法完全正确（无量纲比率，无需年化）
+    lpm1 = np.mean(downside_diff)
+    omega_ratio = (mean_excess_ret / lpm1) + 1 if lpm1 != 0 else np.inf
+
+    # 5. 年化Conditional Sharpe Ratio (CSR) 【修正年化口径】
+    var_threshold = np.percentile(pr, (1 - theta) * 100)
+    cvar = -np.mean(pr[pr <= var_threshold])  # 周度CVaR
+    annual_cvar = cvar * np.sqrt(weeks)  # 年化CVaR
+    csr = (annual_excess_ret / annual_cvar) if annual_cvar != 0 else 0
+
+    # 6. 年化Entropic Sharpe Ratio (ESR) 【修正年化口径】
+    def evar_obj(rho):
+        if rho <= 0: return np.inf
+        max_val = np.max(-pr / rho)
+        sum_exp = np.sum(np.exp(-pr / rho - max_val))
+        return rho * (np.log(sum_exp / (m * (1 - theta))) + max_val)
+
+    res = minimize_scalar(evar_obj, bounds=(1e-5, 5), method='bounded')
+    evar = res.fun  # 周度EVaR
+    annual_evar = evar * np.sqrt(weeks)  # 年化EVaR
+    esr = (annual_excess_ret / annual_evar) if annual_evar != 0 else 0
+
+    # 回撤序列计算 ✅ 原写法完全正确
+    cumulative_returns = np.cumprod(1 + pr)
+    running_max = np.maximum.accumulate(cumulative_returns)
+    drawdowns = (running_max - cumulative_returns) / running_max  # 全期回撤序列，正数为回撤
+
+    # 7. Calmar Ratio (CR) 【修正为标准定义：年化总收益/最大回撤】
+    max_drawdown = np.max(drawdowns)
+    calmar_ratio = (annual_return / max_drawdown) if max_drawdown != 0 else 0
+
+    # 8. 年化Martin Ratio (MR) 【修正为标准定义：年化超额收益/Ulcer Index】
+    ulcer_index = np.sqrt(np.mean(drawdowns ** 2))  # 全期Ulcer Index，无需年化
+    martin_ratio = (annual_excess_ret / ulcer_index) if ulcer_index != 0 else 0
+
+    # 9. 年化Pain Ratio (PR) 【修正为标准定义：年化超额收益/平均回撤】
+    avg_drawdown = np.mean(drawdowns)  # 全期Pain Index，无需年化
+    pain_ratio = (annual_excess_ret / avg_drawdown) if avg_drawdown != 0 else 0
+
+    # 10. 年化Conditional Pain Ratio (CPR) 【修正为标准定义：年化超额收益/尾部CDD】
+    cdd_threshold = np.percentile(drawdowns, theta * 100)
+    cdd = np.mean(drawdowns[drawdowns >= cdd_threshold])  # 全期尾部CDD，无需年化
+    cpr = (annual_excess_ret / cdd) if cdd != 0 else 0
+
+    # 11. 年化Alpha & Beta (CAPM) ✅ 原写法完全正确
+    bench_excess = br - rf
+    slope, intercept, r_value, p_value, std_err = stats.linregress(bench_excess, excess_ret)
+    annual_alpha = intercept * weeks
+
+    return {
+        "Annualized Return": annual_return,
+        "Annualized Volatility": annual_volatility,
+        "Sharpe Ratio": sharpe_ratio,
+        "Sortino Ratio": sortino_ratio,
+        "Omega Ratio": omega_ratio,
+        "Conditional Sharpe Ratio (CSR)": csr,
+        "Entropic Sharpe Ratio (ESR)": esr,
+        "Max Drawdown": max_drawdown,
+        "Calmar Ratio": calmar_ratio,
+        "Martin Ratio": martin_ratio,
+        "Pain Ratio": pain_ratio,
+        "Conditional Pain Ratio (CPR)": cpr,
+        "Annualized Alpha": annual_alpha,
+        "Beta": slope
+    }
+
+虚拟环境python 3.10
+目前数据是20年的每周的股票收益率和指数收益率
+现在我跑了18种方法（不包括index和equal_weight）, 是基于5年的滑动窗口（训练集）跑的，也就是说前5年是训练集没有对应的投资组合，从5年之后每周都有对应的投资组合。
+投资组合数据保存在csv文件，内容格式如下：
+2010-12-31,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+2011-01-07,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903
+2011-01-14,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903,0.03225806451612903
+
+我想用深度强化学习训练一个神经网络决策器，输入过去1年（训练集）的投资组合简单收益率向量（即一个长度维52的向量），
+输出是18维的，代表这18种方法所对应的的投资组合所占的融合比重，
+然后按照这个比例把18个投资组合融合起来生成一个新的组合，
+在validation set上（即训练集后面的3年数据）计算这个融合的新组合 在 10个指标（
+        即 evaluation.py中的 ：
+        "Sharpe Ratio": sharpe_ratio,
+        "Sortino Ratio": sortino_ratio,
+        "Omega Ratio": omega_ratio,
+        "Conditional Sharpe Ratio (CSR)": csr,
+        "Entropic Sharpe Ratio (ESR)": esr,
+        "Calmar Ratio": calmar_ratio,
+        "Martin Ratio": martin_ratio,
+        "Pain Ratio": pain_ratio,
+        "Conditional Pain Ratio (CPR)": cpr,
+        "Annualized Alpha": annual_alpha,）的综合指标（用out-of-sample set 上的18种方法加上市场指数和等权重投资组合加上这个新组合 共21种投资组合 通过熵权法算综合指标.）。
+这个综合指标作为强化学习的reward。
+以上步骤都在in-sample set上进行，in-sample set 选为2011-2019 8年的数据（即训练集验证集必须在这个时间段内），
+2019年往后的数据作为out-of-sample set，在此期间直接使用之前训练好的模型做投资组合融合生成新投资组合并通过evaluation.py计算所有指标。
+
+最终得到的投资组合也保存起来，最终有了所有20种baseline组合和新组合，然后放到一起用21种组合通过熵权法算每种投资组合的综合指标用于对比
+
+目前这个神经网络我想通过谷歌的开源轻量级大模型是叫timesFM吧，使用A4000显卡，通过微调（是不是LoRA微调比较合适还是说有其他的跟合适的方法）来实现,
+然后模型训练基于那个reward通过强化学习的方式训练（因为我没有最优的一组投资组合作为label），目前比较先进的的强化学习训练策略是什么，哪种最适合于这个任务
